@@ -1,4 +1,3 @@
-import { json } from "@remix-run/server-runtime";
 import { z } from "zod";
 import { $replica } from "~/db.server";
 import { getRequestAbortSignal } from "~/services/httpAsyncStorage.server";
@@ -7,6 +6,13 @@ import {
   anyResource,
   createLoaderApiRoute,
 } from "~/services/routeBuilders/apiBuilder.server";
+import { logger } from "~/services/logger.server";
+import { findRunByIdWithMollifierFallback } from "~/v3/mollifier/readFallback.server";
+import {
+  isInitialBufferedSubscriptionRequest,
+  recordRealtimeBufferedSubscription,
+} from "~/v3/mollifier/mollifierTelemetry.server";
+import { resolveRealtimeRunResource } from "~/v3/mollifier/realtimeRunResource.server";
 
 const ParamsSchema = z.object({
   runId: z.string(),
@@ -18,7 +24,7 @@ export const loader = createLoaderApiRoute(
     allowJWT: true,
     corsStrategy: "all",
     findResource: async (params, authentication) => {
-      return $replica.taskRun.findFirst({
+      const pgRun = await $replica.taskRun.findFirst({
         where: {
           friendlyId: params.runId,
           runtimeEnvironmentId: authentication.environment.id,
@@ -31,6 +37,23 @@ export const loader = createLoaderApiRoute(
           },
         },
       });
+
+      // Buffered fallback. If the run is sitting in the mollifier buffer
+      // (no PG row yet), open the Electric subscription anyway: the
+      // shape stream returns an empty initial snapshot, and when the
+      // drainer INSERTs the PG row Electric streams it to the client.
+      // Without this branch the route 404s, ShapeStream stops on the
+      // first response, and the hook silently hangs even after the run
+      // materialises (no auto-recovery).
+      const bufferedSynthetic = pgRun
+        ? null
+        : await findRunByIdWithMollifierFallback({
+            runId: params.runId,
+            environmentId: authentication.environment.id,
+            organizationId: authentication.environment.organizationId,
+          });
+
+      return resolveRealtimeRunResource({ pgRun, bufferedSynthetic });
     },
     authorization: {
       action: "read",
@@ -48,6 +71,22 @@ export const loader = createLoaderApiRoute(
     },
   },
   async ({ authentication, request, resource: run, apiVersion }) => {
+    // Observability for buffered-window subscriptions. The gate keeps
+    // the counter at one tick per subscription instead of one tick per
+    // ~20s live-poll iteration (see `isInitialBufferedSubscriptionRequest`).
+    const bufferedDwellMs = (run as { __bufferedDwellMs?: number }).__bufferedDwellMs;
+    if (
+      typeof bufferedDwellMs === "number" &&
+      isInitialBufferedSubscriptionRequest(request.url)
+    ) {
+      recordRealtimeBufferedSubscription(authentication.environment.id);
+      logger.info("mollifier.realtime.buffered_subscription", {
+        runId: run.friendlyId,
+        envId: authentication.environment.id,
+        bufferDwellMs: bufferedDwellMs,
+      });
+    }
+
     return realtimeClient.streamRun(
       request.url,
       authentication.environment,
